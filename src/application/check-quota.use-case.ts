@@ -13,16 +13,14 @@ import type {
   RateLimitStateSnapshot,
 } from '../domain/index.js';
 import type { QuotaStateStore } from './ports/index.js';
-import {
-  QuotaPolicyInputSchema,
-  QuotaRequestSchema,
-  resolvePolicyInput,
-} from './schemas.js';
+import { QuotaRequestSchema } from './schemas.js';
 
-/** A live check: the server supplies the time and the state, so the caller sends neither. */
+/**
+ * A live check: the server supplies the policy, the time and the state, so the
+ * caller sends only who is asking, for what, and at what weight.
+ */
 export const CheckQuotaInputSchema = z.object({
-  request: QuotaRequestSchema.omit({ timestamp: true }),
-  policy: QuotaPolicyInputSchema.optional(),
+  request: QuotaRequestSchema.omit({ timestamp: true, override: true }),
 });
 
 export type CheckQuotaInput = z.infer<typeof CheckQuotaInputSchema>;
@@ -103,7 +101,7 @@ export class CheckQuotaUseCase {
 
   public async execute(rawInput: CheckQuotaInput): Promise<QuotaDecision> {
     const parsed = CheckQuotaInputSchema.parse(rawInput);
-    const policy = resolvePolicyInput(parsed.policy, this.basePolicy);
+    const policy = this.basePolicy;
     const stamp = (): QuotaRequest => ({
       ...parsed.request,
       timestamp: formatUtcIsoTimestamp(this.clock()),

@@ -208,13 +208,12 @@ describe('HTTP trust boundary', () => {
       expect(withBaseline.json().errors[0].path).toBe('baselinePolicy');
     });
 
-    it('lets an operator key with allowPolicyOverrides use inline overrides', async () => {
-      const res = await app.inject({
+    it('refuses policy patches and inline overrides on /check even from an operator key', async () => {
+      const override = await app.inject({
         method: 'POST',
         url: '/v1/quotas/check',
         headers: bearer(ADMIN_KEY),
         payload: {
-          // A fresh tenant: earlier tests already spent acme's live bucket.
           request: freeRequest({
             tenantId: 'ops-sandbox',
             weight: 1000,
@@ -222,8 +221,48 @@ describe('HTTP trust boundary', () => {
           }),
         },
       });
-      expect(res.statusCode).toBe(200);
-      expect(res.json().allowed).toBe(true);
+      expect(override.statusCode).toBe(403);
+      expect(override.json().errors[0].path).toBe('request.override');
+
+      const policy = await app.inject({
+        method: 'POST',
+        url: '/v1/quotas/check',
+        headers: bearer(ADMIN_KEY),
+        payload: {
+          request: freeRequest({ tenantId: 'ops-sandbox' }),
+          policy: { tiers: { FREE: { burstCapacity: 1e9 } } },
+        },
+      });
+      expect(policy.statusCode).toBe(403);
+      expect(policy.json().errors[0].path).toBe('policy');
+    });
+
+    it('lets an operator key use policy patches and inline overrides on the simulation endpoints', async () => {
+      const batch = await app.inject({
+        method: 'POST',
+        url: '/v1/quotas/batch',
+        headers: bearer(ADMIN_KEY),
+        payload: {
+          requests: [
+            simRequest({ weight: 1000, override: { burstCapacity: 1e9 } }),
+          ],
+          policy: { tiers: { FREE: { limit: 20 } } },
+        },
+      });
+      expect(batch.statusCode).toBe(200);
+      expect(batch.json().decisions[0].allowed).toBe(true);
+
+      const diff = await app.inject({
+        method: 'POST',
+        url: '/v1/quotas/replay-diff',
+        headers: bearer(ADMIN_KEY),
+        payload: {
+          requests: [simRequest({ override: { limit: 50 } })],
+          baselinePolicy: { tiers: { FREE: { burstCapacity: 1 } } },
+          candidatePolicy: { tiers: { FREE: { burstCapacity: 8 } } },
+        },
+      });
+      expect(diff.statusCode).toBe(200);
     });
 
     it('evaluates against the configured server policy, not the built-in default', async () => {
