@@ -6,7 +6,9 @@ import {
 } from '../domain/index.js';
 import type {
   QuotaDecision,
+  QuotaPolicyConfig,
   QuotaSequenceResult,
+  QuotaTier,
   TierPreset,
 } from '../domain/index.js';
 import {
@@ -28,31 +30,45 @@ export interface ListTiersResult {
 
 export class EvaluateQuotaUseCase {
   private readonly engine: QuotaPolicyEngine;
+  private readonly basePolicy: QuotaPolicyConfig;
 
-  constructor(engine = new QuotaPolicyEngine()) {
+  /**
+   * @param basePolicy The policy every evaluation starts from. Callers that supply a
+   * `policy` patch are merged on top of it; the HTTP layer forbids that by default.
+   */
+  constructor(
+    engine = new QuotaPolicyEngine(),
+    basePolicy: QuotaPolicyConfig = DEFAULT_POLICY_CONFIG,
+  ) {
     this.engine = engine;
+    this.basePolicy = basePolicy;
   }
 
   public execute(rawInput: EvaluateQuotaInput): QuotaDecision {
     const parsed = EvaluateQuotaInputSchema.parse(rawInput);
-    const policy = resolvePolicyInput(parsed.policy, DEFAULT_POLICY_CONFIG);
+    const policy = resolvePolicyInput(parsed.policy, this.basePolicy);
     const state = parsed.state ?? EMPTY_STATE_SNAPSHOT;
     return this.engine.evaluate(parsed.request, policy, state);
   }
 
   public executeBatch(rawInput: EvaluateQuotaBatchInput): QuotaSequenceResult {
     const parsed = EvaluateQuotaBatchInputSchema.parse(rawInput);
-    const policy = resolvePolicyInput(parsed.policy, DEFAULT_POLICY_CONFIG);
+    const policy = resolvePolicyInput(parsed.policy, this.basePolicy);
     const initialState = parsed.initialState ?? EMPTY_STATE_SNAPSHOT;
     return this.engine.evaluateSequence(parsed.requests, policy, initialState);
   }
 
   public listTiers(): ListTiersResult {
+    const policy = this.basePolicy;
     return {
-      policyId: DEFAULT_POLICY_CONFIG.policyId,
-      version: DEFAULT_POLICY_CONFIG.version,
-      policyDigest: this.engine.computePolicyDigest(DEFAULT_POLICY_CONFIG),
-      tiers: TIER_PRESET_LIST,
+      policyId: policy.policyId,
+      version: policy.version,
+      policyDigest: this.engine.computePolicyDigest(policy),
+      // Keep preset labels, but report the rules actually in force.
+      tiers: TIER_PRESET_LIST.map((preset) => ({
+        ...preset,
+        rule: policy.tiers[preset.tier as QuotaTier],
+      })),
     };
   }
 }
