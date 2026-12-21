@@ -1,5 +1,10 @@
 import Fastify from 'fastify';
-import type { FastifyInstance, FastifyReply } from 'fastify';
+import type {
+  FastifyInstance,
+  FastifyReply,
+  FastifyRequest,
+  preHandlerAsyncHookHandler,
+} from 'fastify';
 import swagger from '@fastify/swagger';
 import swaggerUi from '@fastify/swagger-ui';
 import {
@@ -16,11 +21,73 @@ import {
   buildProblemDetails,
   mapErrorToProblemDetails,
 } from './problem-details.js';
+import {
+  authenticate,
+  authorizeQuotaBody,
+  extractApiKey,
+  resolveHttpServerConfig,
+} from './security.js';
+import type {
+  HttpServerConfig,
+  Principal,
+  QuotaEndpoint,
+  ResolvedHttpServerConfig,
+} from './security.js';
+import type { ProblemDetails } from './problem-details.js';
+
+declare module 'fastify' {
+  interface FastifyRequest {
+    principal?: Principal;
+  }
+}
 
 export interface HttpServerDependencies {
   readonly evaluateQuotaUseCase?: EvaluateQuotaUseCase;
   readonly replayQuotaDiffUseCase?: ReplayQuotaDiffUseCase;
   readonly logger?: boolean;
+  /**
+   * Trust-boundary configuration: server-owned policy, tenant tiers, API keys and
+   * batch limits. With no API keys configured every /v1 route answers 401.
+   */
+  readonly config?: HttpServerConfig;
+}
+
+function sendProblem(reply: FastifyReply, problem: ProblemDetails): FastifyReply {
+  return reply.code(problem.status).type('application/problem+json').send(problem);
+}
+
+function quotaGuard(
+  endpoint: QuotaEndpoint,
+  config: ResolvedHttpServerConfig,
+): preHandlerAsyncHookHandler {
+  return async function guard(request: FastifyRequest, reply: FastifyReply) {
+    const principal = authenticate(extractApiKey(request.headers), config.apiKeys);
+    if (!principal) {
+      reply.header('WWW-Authenticate', 'Bearer realm="quota-policy-engine"');
+      return sendProblem(
+        reply,
+        buildProblemDetails(
+          401,
+          'Unauthorized',
+          'A valid API key is required (Authorization: Bearer <key> or X-Api-Key).',
+          request.url,
+          'unauthorized',
+        ),
+      );
+    }
+    request.principal = principal;
+    const problem = authorizeQuotaBody(
+      endpoint,
+      request.body,
+      principal,
+      config,
+      request.url,
+    );
+    if (problem) {
+      return sendProblem(reply, problem);
+    }
+    return undefined;
+  };
 }
 
 function applyRateLimitHeaders(
@@ -38,10 +105,13 @@ function applyRateLimitHeaders(
 export async function buildHttpServer(
   deps: HttpServerDependencies = {},
 ): Promise<FastifyInstance> {
+  const config = resolveHttpServerConfig(deps.config);
   const evaluateQuotaUseCase =
-    deps.evaluateQuotaUseCase ?? new EvaluateQuotaUseCase();
+    deps.evaluateQuotaUseCase ??
+    new EvaluateQuotaUseCase(undefined, config.policy);
   const replayQuotaDiffUseCase =
-    deps.replayQuotaDiffUseCase ?? new ReplayQuotaDiffUseCase();
+    deps.replayQuotaDiffUseCase ??
+    new ReplayQuotaDiffUseCase(undefined, config.policy);
 
   const app = Fastify({
     logger: deps.logger ?? false,
@@ -60,6 +130,12 @@ export async function buildHttpServer(
         { name: 'System', description: 'Health and tier metadata endpoints' },
         { name: 'Quotas', description: 'Quota checks, batch traces, and policy replay diffs' },
       ],
+      components: {
+        securitySchemes: {
+          bearerAuth: { type: 'http', scheme: 'bearer' },
+          apiKeyHeader: { type: 'apiKey', in: 'header', name: 'X-Api-Key' },
+        },
+      },
     },
   });
 
@@ -134,8 +210,10 @@ export async function buildHttpServer(
   app.post(
     '/v1/quotas/check',
     {
+      preHandler: quotaGuard('check', config),
       schema: {
         tags: ['Quotas'],
+        security: [{ bearerAuth: [] }, { apiKeyHeader: [] }],
         summary: 'Evaluate a single quota request against policy and state snapshot',
       },
     },
@@ -151,8 +229,10 @@ export async function buildHttpServer(
   app.post(
     '/v1/quotas/batch',
     {
+      preHandler: quotaGuard('batch', config),
       schema: {
         tags: ['Quotas'],
+        security: [{ bearerAuth: [] }, { apiKeyHeader: [] }],
         summary: 'Evaluate an ordered sequence of quota requests deterministically',
       },
     },
@@ -171,8 +251,10 @@ export async function buildHttpServer(
   app.post(
     '/v1/quotas/replay-diff',
     {
+      preHandler: quotaGuard('replay-diff', config),
       schema: {
         tags: ['Quotas'],
+        security: [{ bearerAuth: [] }, { apiKeyHeader: [] }],
         summary: 'Replay a request sequence against baseline and candidate policies to project 429 deltas',
       },
     },

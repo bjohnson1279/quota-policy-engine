@@ -1,12 +1,17 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { buildHttpServer } from '../../src/infrastructure/http/server.js';
+import { hashApiKey } from '../../src/infrastructure/http/security.js';
+
+const AUTH = { authorization: 'Bearer test-key' };
 
 describe('HTTP API (Fastify inject)', () => {
   let app: FastifyInstance;
 
   beforeAll(async () => {
-    app = await buildHttpServer();
+    app = await buildHttpServer({
+      config: { apiKeys: [{ id: 'test', keySha256: hashApiKey('test-key') }] },
+    });
     await app.ready();
   });
 
@@ -51,6 +56,7 @@ describe('HTTP API (Fastify inject)', () => {
   it('POST /v1/quotas/check returns 200 then 429 with RateLimit-* and Retry-After headers', async () => {
     const first = await app.inject({
       method: 'POST',
+      headers: AUTH,
       url: '/v1/quotas/check',
       payload: {
         request: {
@@ -76,6 +82,7 @@ describe('HTTP API (Fastify inject)', () => {
     // Second request using returned nextState is denied with HTTP 429 + Retry-After
     const second = await app.inject({
       method: 'POST',
+      headers: AUTH,
       url: '/v1/quotas/check',
       payload: {
         request: {
@@ -112,6 +119,7 @@ describe('HTTP API (Fastify inject)', () => {
 
     const res = await app.inject({
       method: 'POST',
+      headers: AUTH,
       url: '/v1/quotas/batch',
       payload: { requests },
     });
@@ -135,6 +143,7 @@ describe('HTTP API (Fastify inject)', () => {
 
     const res = await app.inject({
       method: 'POST',
+      headers: AUTH,
       url: '/v1/quotas/replay-diff',
       payload: {
         requests,
@@ -158,6 +167,7 @@ describe('HTTP API (Fastify inject)', () => {
   it('returns RFC 7807 application/problem+json for offset-less timestamps, invalid weights, and 404 routes', async () => {
     const badTs = await app.inject({
       method: 'POST',
+      headers: AUTH,
       url: '/v1/quotas/check',
       payload: {
         request: {
@@ -177,6 +187,7 @@ describe('HTTP API (Fastify inject)', () => {
 
     const badWeight = await app.inject({
       method: 'POST',
+      headers: AUTH,
       url: '/v1/quotas/check',
       payload: {
         request: {
