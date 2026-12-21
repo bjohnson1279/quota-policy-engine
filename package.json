@@ -46,8 +46,8 @@
     "zod": "^3.24.2"
   },
   "devDependencies": {
-    "@types/node": "^22.13.10",
     "typescript": "^7.1.2",
+    "@types/node": "^26.6.12",
     "vitest": "^3.0.9"
   }
 }
