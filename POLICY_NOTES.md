@@ -21,3 +21,8 @@ The built-in `FREE`, `PRO`, and `ENTERPRISE` tier presets in `src/domain/presets
   4. Tenant + Route override (`tenantRouteOverrides["${tenantId}::${route}"]`)
   5. Inline request override (`request.override`)
 - **Stateless Purity**: `src/domain/` contains zero I/O, timer, HTTP, database, or ambient clock (`Date.now()`) calls. Callers pass immutable `RateLimitStateSnapshot` values in and receive updated snapshots plus deterministic `AuditEntry[]` traces out.
+- **Partition Keys**: State is partitioned by `${tenantId}::${route}`. To keep keys unambiguous, a `tenantId` must not contain `::` or end with `:` (rejected with `INVALID_TENANT_ID`). Routes may contain `::`.
+- **Late Requests**: A request timestamped before the stored window is charged to the newer stored window (`WINDOW_OUT_OF_ORDER`) rather than rotating the window backwards. Token buckets never refill backwards; sliding windows keep their newer counts.
+- **Oversize Requests**: A request whose weight exceeds the rule's capacity (`burstCapacity` for `TOKEN_BUCKET`, `limit` for window algorithms) is denied with `DENIED_COST_EXCEEDS_CAPACITY`, `retryAfterSeconds: null` (no `Retry-After` header), and no change to state, since it can never be admitted under that rule.
+- **Algorithm Changes**: When the resolved rule's algorithm differs from the stored partition state, consumed units are carried over into the new algorithm's state (`STATE_MIGRATED` audit entry). Token-bucket usage is measured against the new rule's capacity and ignores elapsed refill, so the carry-over errs toward denying.
+- **State Encoding**: Decimal strings in state snapshots are always written in plain notation (e.g. `0.0000001`, never `1e-7`). Exponent notation from older versions is still accepted on input.
