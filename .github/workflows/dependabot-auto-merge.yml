@@ -1,7 +1,12 @@
 name: Dependabot Auto-Merge
 
+# Uses `pull_request`, not `pull_request_target`: GitHub's default Actions
+# policy blocks `pull_request_target` in public repositories, which made every
+# run end in "startup_failure". For Dependabot-authored PRs, the `permissions`
+# block below is honored, so GITHUB_TOKEN can still approve and enable auto-merge.
+# https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
 
 permissions:
@@ -11,7 +16,7 @@ permissions:
 jobs:
   dependabot-auto-merge:
     runs-on: ubuntu-latest
-    if: github.actor == 'dependabot[bot]'
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
     steps:
       - name: Fetch Dependabot metadata
         id: metadata
