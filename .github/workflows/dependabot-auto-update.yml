@@ -1,0 +1,45 @@
+name: Dependabot Auto-Update
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: dependabot-auto-update-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  update-dependabot-prs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Update open Dependabot PRs with latest default branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          PR_NUMBERS=$(gh pr list \
+            --repo "$REPO" \
+            --base main \
+            --state open \
+            --author "app/dependabot" \
+            --json number \
+            --jq '.[].number')
+
+          if [ -z "$PR_NUMBERS" ]; then
+            echo "No open Dependabot pull requests to update."
+            exit 0
+          fi
+
+          for PR_NUMBER in $PR_NUMBERS; do
+            echo "Updating Dependabot PR #$PR_NUMBER with latest main..."
+            gh api \
+              --method PUT \
+              -H "Accept: application/vnd.github+json" \
+              "repos/$REPO/pulls/$PR_NUMBER/update-branch" \
+              || echo "Skipped or already up to date for PR #$PR_NUMBER"
+          done
