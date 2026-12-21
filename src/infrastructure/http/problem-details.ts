@@ -1,4 +1,5 @@
 import { ZodError } from 'zod';
+import { QuotaStateConflictError } from '../../application/index.js';
 import { DomainValidationError } from '../../domain/index.js';
 
 export interface ProblemDetailError {
@@ -67,6 +68,16 @@ export function mapErrorToProblemDetails(
           message: err.message,
         },
       ],
+    );
+  }
+
+  if (err instanceof QuotaStateConflictError) {
+    return buildProblemDetails(
+      503,
+      'State Contention',
+      'The quota state for this partition is under heavy concurrent update; retry shortly.',
+      instance,
+      'state-contention',
     );
   }
 
