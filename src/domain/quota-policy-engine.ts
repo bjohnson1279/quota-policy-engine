@@ -20,6 +20,16 @@ import type {
   RateLimitStateSnapshot,
 } from './types.js';
 
+/**
+ * Partition keys are `${tenantId}::${route}`. A tenantId that contains "::" or
+ * ends with ":" lets two different (tenant, route) pairs produce the same key,
+ * so such ids are rejected. Routes may contain "::": the first "::" in a key is
+ * then always the separator.
+ */
+export function isUnambiguousTenantId(tenantId: string): boolean {
+  return !tenantId.includes('::') && !tenantId.endsWith(':');
+}
+
 export const EMPTY_STATE_SNAPSHOT: RateLimitStateSnapshot = {
   partitions: {},
 };
@@ -149,6 +159,13 @@ export class QuotaPolicyEngine {
       throw new DomainValidationError(
         'INVALID_TENANT_ID',
         'tenantId must be a non-empty string.',
+        'tenantId',
+      );
+    }
+    if (!isUnambiguousTenantId(request.tenantId)) {
+      throw new DomainValidationError(
+        'INVALID_TENANT_ID',
+        `tenantId "${request.tenantId}" must not contain "::" or end with ":", because "::" separates tenant and route in partition keys.`,
         'tenantId',
       );
     }
