@@ -11,6 +11,7 @@ describe('HTTP API (Fastify inject)', () => {
   beforeAll(async () => {
     app = await buildHttpServer({
       config: { apiKeys: [{ id: 'test', keySha256: hashApiKey('test-key') }] },
+      clock: () => Date.parse('2026-04-01T00:00:00.000Z'),
     });
     await app.ready();
   });
@@ -64,7 +65,6 @@ describe('HTTP API (Fastify inject)', () => {
           tenantId: 'tenant-http',
           route: 'POST /v1/items',
           tier: 'FREE',
-          timestamp: '2026-04-01T00:00:00.000Z',
           weight: 5,
         },
       },
@@ -79,7 +79,9 @@ describe('HTTP API (Fastify inject)', () => {
     const firstBody = first.json();
     expect(firstBody.allowed).toBe(true);
 
-    // Second request using returned nextState is denied with HTTP 429 + Retry-After
+    expect(firstBody.evaluatedAt).toBe('2026-04-01T00:00:00.000Z');
+
+    // The server remembers the first request, so the second is denied with 429 + Retry-After
     const second = await app.inject({
       method: 'POST',
       headers: AUTH,
@@ -90,10 +92,8 @@ describe('HTTP API (Fastify inject)', () => {
           tenantId: 'tenant-http',
           route: 'POST /v1/items',
           tier: 'FREE',
-          timestamp: '2026-04-01T00:00:00.000Z',
           weight: 1,
         },
-        state: firstBody.nextState,
       },
     });
 
@@ -168,14 +168,16 @@ describe('HTTP API (Fastify inject)', () => {
     const badTs = await app.inject({
       method: 'POST',
       headers: AUTH,
-      url: '/v1/quotas/check',
+      url: '/v1/quotas/batch',
       payload: {
-        request: {
-          tenantId: 't-1',
-          route: 'GET /v1/x',
-          tier: 'FREE',
-          timestamp: '2026-04-01T00:00:00',
-        },
+        requests: [
+          {
+            tenantId: 't-1',
+            route: 'GET /v1/x',
+            tier: 'FREE',
+            timestamp: '2026-04-01T00:00:00',
+          },
+        ],
       },
     });
     expect(badTs.statusCode).toBe(400);
@@ -183,7 +185,7 @@ describe('HTTP API (Fastify inject)', () => {
     const badTsBody = badTs.json();
     expect(badTsBody.status).toBe(400);
     expect(badTsBody.title).toBe('Validation Failed');
-    expect(badTsBody.errors[0].path).toBe('request.timestamp');
+    expect(badTsBody.errors[0].path).toBe('requests.0.timestamp');
 
     const badWeight = await app.inject({
       method: 'POST',
@@ -194,7 +196,6 @@ describe('HTTP API (Fastify inject)', () => {
           tenantId: 't-1',
           route: 'GET /v1/x',
           tier: 'FREE',
-          timestamp: '2026-04-01T00:00:00Z',
           weight: -2,
         },
       },
