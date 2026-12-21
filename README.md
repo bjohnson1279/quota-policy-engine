@@ -49,6 +49,41 @@ console.log(decision.statusCode, decision.remaining, decision.policyDigest);
 - `POST /v1/quotas/batch`
 - `POST /v1/quotas/replay-diff`
 
+### Security model
+
+The three `/v1/quotas/*` routes require an API key (`Authorization: Bearer <key>` or `X-Api-Key: <key>`); `/health`, `/tiers` and `/docs` stay open. With no keys configured every `/v1` route answers `401`.
+
+Policy is server-owned. The server evaluates against the policy in its config file, and by default refuses (`403`) a request that brings its own `policy`, a replay `baselinePolicy`, or a per-request `override`. Only a key with `allowPolicyOverrides: true` may send those. `candidatePolicy` on `/replay-diff` is always allowed, since that route only projects what a candidate would do.
+
+A key may be bound to one `tenantId`; it is then refused for any other tenant. `tenantTiers` assigns tenants to tiers on the server; a request claiming a different tier for a listed tenant is refused.
+
+`/batch` and `/replay-diff` accept at most `maxBatchSize` requests (default 1000) and answer `413` above that.
+
+Rate-limit state is still passed in by the caller, so a caller can reset its own state by sending an empty snapshot. A server-side state store is planned and will close that gap.
+
+Start the server with `QPE_CONFIG_FILE` pointing at a JSON file:
+
+```json
+{
+  "policy": { "policyId": "prod", "version": "1", "tiers": { "FREE": { "...": "..." }, "PRO": {}, "ENTERPRISE": {} } },
+  "tenantTiers": { "acme": "FREE", "bigco": "ENTERPRISE" },
+  "maxBatchSize": 1000,
+  "apiKeys": [
+    { "id": "edge-gateway", "keySha256": "<sha256 hex of the key>" },
+    { "id": "acme-direct", "keySha256": "<sha256 hex>", "tenantId": "acme" },
+    { "id": "policy-ops", "keySha256": "<sha256 hex>", "allowPolicyOverrides": true }
+  ]
+}
+```
+
+`policy` is optional and defaults to the built-in tier presets. Only key hashes are stored; to hash a key:
+
+```bash
+node -e "console.log(require('crypto').createHash('sha256').update(process.argv[1]).digest('hex'))" "$API_KEY"
+```
+
+The in-process library (`evaluateQuota` and friends) and the read-only MCP server are unchanged: they run inside a trusted process and still accept a caller-supplied policy.
+
 ## MCP Server (`stdio`)
 
 ```bash
