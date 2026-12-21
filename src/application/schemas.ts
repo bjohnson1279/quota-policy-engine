@@ -40,7 +40,7 @@ export const UtcIsoTimestampSchema = z
 
 export const PositiveWeightSchema = z
   .number({
-    invalid_type_error: 'weight must be a positive finite number',
+    error: 'weight must be a positive finite number',
   })
   .finite('weight must be a finite number')
   .positive('weight must be greater than 0');
