@@ -8,7 +8,8 @@ Pure, deterministic, clock-injected rate-limiting and quota policy engine built 
   - Value objects & types: `QuotaPolicyConfig`, `RateLimitStateSnapshot`, `QuotaRequest`, `QuotaDecision`, `AuditEntry`.
   - Evaluators: `QuotaEvaluator` using data-driven strategy dispatch for `TOKEN_BUCKET`, `FIXED_WINDOW`, and `SLIDING_WINDOW_COUNTER` with `decimal.js` precision.
   - Engine: `QuotaPolicyEngine` (`evaluate`, `evaluateSequence`, `replayDiff`, canonical SHA-256 `policyDigest`).
-- **`src/application/`**: Zod-validated use cases (`EvaluateQuotaUseCase`, `ReplayQuotaDiffUseCase`).
+- **`src/application/`**: Zod-validated use cases (`EvaluateQuotaUseCase`, `ReplayQuotaDiffUseCase`, and the stateful `CheckQuotaUseCase`) and the `QuotaStateStore` port.
+- **`src/infrastructure/state/`**: `InMemoryQuotaStateStore` and `RedisQuotaStateStore`, both with atomic compare-and-swap and idle expiry.
 - **`src/index.ts`**: In-process library exports (`evaluateQuota`, `evaluateQuotaSequence`, `replayQuotaDiff`, `listQuotaTiers`, schemas, and types).
 - **`src/infrastructure/http/`**: Fastify + Zod + OpenAPI Swagger UI (`/docs`) with RFC 7807 `application/problem+json` errors and `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset`, and `Retry-After` headers.
 - **`src/infrastructure/mcp/`**: Read-only MCP `stdio` server exposing `list_quota_tiers`, `simulate_rate_limit_trace`, and `diff_quota_policies`.
@@ -59,7 +60,22 @@ A key may be bound to one `tenantId`; it is then refused for any other tenant. `
 
 `/batch` and `/replay-diff` accept at most `maxBatchSize` requests (default 1000) and answer `413` above that.
 
-Rate-limit state is still passed in by the caller, so a caller can reset its own state by sending an empty snapshot. A server-side state store is planned and will close that gap.
+### Server-owned state
+
+`/v1/quotas/check` is the live endpoint. The server keeps each partition's state (`tenantId::route`) in its state store and stamps the check with its own clock, so a caller cannot reset or rewind its own limit. A `/check` body that carries `state`, or a `request.timestamp`, is refused with `403` whatever the key, and the response no longer includes `nextState`.
+
+Each check reads the partition, evaluates it, and writes it back with compare-and-swap. If another instance wrote in between, the check re-reads and evaluates again, so two concurrent requests can never spend the same tokens. Within one instance, checks on the same partition also queue behind each other. After repeated lost races (8 by default) the server answers `503` with `Retry-After: 1`. A denied check writes nothing.
+
+Idle partitions expire once they would have fully reset: the full refill time for a token bucket, one window for a fixed window, two windows for a sliding window, plus one second. Expiring them never changes a decision.
+
+Two stores ship:
+
+- `memory` (default): per process, lost on restart. Correct for a single instance only.
+- `redis`: shared by every instance. Set `"stateStore": { "driver": "redis", "keyPrefix": "qpe:state:" }` and put the URL in `REDIS_URL`. Each partition is a Redis hash, and the compare-and-swap is one Lua script.
+
+`/batch` and `/replay-diff` remain stateless simulations: they never read or write the store, they still take caller timestamps, and their decisions consume no live quota. Only a key with `allowPolicyOverrides` may seed them with `initialState`.
+
+To use another backend, implement `QuotaStateStore` (`get`, `compareAndSet`, `close`) and pass it to `buildHttpServer({ stateStore })`.
 
 Start the server with `QPE_CONFIG_FILE` pointing at a JSON file:
 
@@ -68,6 +84,7 @@ Start the server with `QPE_CONFIG_FILE` pointing at a JSON file:
   "policy": { "policyId": "prod", "version": "1", "tiers": { "FREE": { "...": "..." }, "PRO": {}, "ENTERPRISE": {} } },
   "tenantTiers": { "acme": "FREE", "bigco": "ENTERPRISE" },
   "maxBatchSize": 1000,
+  "stateStore": { "driver": "redis" },
   "apiKeys": [
     { "id": "edge-gateway", "keySha256": "<sha256 hex of the key>" },
     { "id": "acme-direct", "keySha256": "<sha256 hex>", "tenantId": "acme" },

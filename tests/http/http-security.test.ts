@@ -20,9 +20,13 @@ function freeRequest(overrides: Record<string, unknown> = {}) {
     tenantId: 'acme',
     route: 'POST /v1/jobs',
     tier: 'FREE',
-    timestamp: '2026-04-01T00:00:00.000Z',
     ...overrides,
   };
+}
+
+/** Simulation endpoints (/batch, /replay-diff) still take caller timestamps. */
+function simRequest(overrides: Record<string, unknown> = {}) {
+  return freeRequest({ timestamp: '2026-04-01T00:00:00.000Z', ...overrides });
 }
 
 describe('HTTP trust boundary', () => {
@@ -162,7 +166,7 @@ describe('HTTP trust boundary', () => {
         method: 'POST',
         url: '/v1/quotas/batch',
         headers: bearer(SERVICE_KEY),
-        payload: { requests: [freeRequest()], policy },
+        payload: { requests: [simRequest()], policy },
       });
       expect(batch.statusCode).toBe(403);
     });
@@ -173,7 +177,7 @@ describe('HTTP trust boundary', () => {
         url: '/v1/quotas/batch',
         headers: bearer(SERVICE_KEY),
         payload: {
-          requests: [freeRequest(), freeRequest({ override: { limit: 1e6 } })],
+          requests: [simRequest(), simRequest({ override: { limit: 1e6 } })],
         },
       });
       expect(res.statusCode).toBe(403);
@@ -181,7 +185,7 @@ describe('HTTP trust boundary', () => {
     });
 
     it('replay-diff accepts a candidatePolicy but not a baselinePolicy from a normal key', async () => {
-      const requests = [freeRequest()];
+      const requests = [simRequest()];
       const candidateOnly = await app.inject({
         method: 'POST',
         url: '/v1/quotas/replay-diff',
@@ -210,7 +214,12 @@ describe('HTTP trust boundary', () => {
         url: '/v1/quotas/check',
         headers: bearer(ADMIN_KEY),
         payload: {
-          request: freeRequest({ weight: 1000, override: { burstCapacity: 1e9 } }),
+          // A fresh tenant: earlier tests already spent acme's live bucket.
+          request: freeRequest({
+            tenantId: 'ops-sandbox',
+            weight: 1000,
+            override: { burstCapacity: 1e9 },
+          }),
         },
       });
       expect(res.statusCode).toBe(200);
@@ -266,7 +275,7 @@ describe('HTTP trust boundary', () => {
         url: '/v1/quotas/batch',
         headers: bearer(ACME_KEY),
         payload: {
-          requests: [freeRequest(), freeRequest({ tenantId: 'someone-else' })],
+          requests: [simRequest(), simRequest({ tenantId: 'someone-else' })],
         },
       });
       expect(res.statusCode).toBe(403);
@@ -323,9 +332,79 @@ describe('HTTP trust boundary', () => {
     });
   });
 
+  describe('server-owned state', () => {
+    it('refuses caller-supplied state on /check, even from an operator key', async () => {
+      for (const key of [SERVICE_KEY, ADMIN_KEY]) {
+        const res = await app.inject({
+          method: 'POST',
+          url: '/v1/quotas/check',
+          headers: bearer(key),
+          payload: { request: freeRequest(), state: { partitions: {} } },
+        });
+        expect(res.statusCode).toBe(403);
+        expect(res.json().errors[0].path).toBe('state');
+      }
+    });
+
+    it('refuses a caller timestamp on /check, even from an operator key', async () => {
+      for (const key of [SERVICE_KEY, ADMIN_KEY]) {
+        const res = await app.inject({
+          method: 'POST',
+          url: '/v1/quotas/check',
+          headers: bearer(key),
+          payload: { request: simRequest() },
+        });
+        expect(res.statusCode).toBe(403);
+        expect(res.json().errors[0].path).toBe('request.timestamp');
+      }
+    });
+
+    it('lets only operator keys seed a simulation with initialState', async () => {
+      const payload = {
+        requests: [simRequest()],
+        initialState: { partitions: {} },
+      };
+      const normal = await app.inject({
+        method: 'POST',
+        url: '/v1/quotas/batch',
+        headers: bearer(SERVICE_KEY),
+        payload,
+      });
+      expect(normal.statusCode).toBe(403);
+      expect(normal.json().errors[0].path).toBe('initialState');
+
+      const diff = await app.inject({
+        method: 'POST',
+        url: '/v1/quotas/replay-diff',
+        headers: bearer(SERVICE_KEY),
+        payload: { ...payload, candidatePolicy: { tiers: {} } },
+      });
+      expect(diff.statusCode).toBe(403);
+
+      const operator = await app.inject({
+        method: 'POST',
+        url: '/v1/quotas/batch',
+        headers: bearer(ADMIN_KEY),
+        payload,
+      });
+      expect(operator.statusCode).toBe(200);
+    });
+
+    it('does not echo nextState from /check', async () => {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/v1/quotas/check',
+        headers: bearer(SERVICE_KEY),
+        payload: { request: freeRequest({ tenantId: 'echo-check' }) },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).not.toHaveProperty('nextState');
+    });
+  });
+
   describe('batch size cap', () => {
     const many = (n: number) =>
-      Array.from({ length: n }, (_, i) => freeRequest({ requestId: `r-${i}` }));
+      Array.from({ length: n }, (_, i) => simRequest({ requestId: `r-${i}` }));
 
     it('accepts a batch at the limit', async () => {
       const res = await app.inject({
@@ -369,6 +448,24 @@ describe('HTTP trust boundary', () => {
 });
 
 describe('security config', () => {
+  it('defaults the state store to memory and accepts redis', () => {
+    expect(resolveHttpServerConfig({ apiKeys: [] }).stateStore).toEqual({
+      driver: 'memory',
+    });
+    expect(
+      resolveHttpServerConfig({
+        apiKeys: [],
+        stateStore: { driver: 'redis', keyPrefix: 'qpe:prod:' },
+      }).stateStore,
+    ).toEqual({ driver: 'redis', keyPrefix: 'qpe:prod:' });
+    expect(() =>
+      resolveHttpServerConfig({
+        apiKeys: [],
+        stateStore: { driver: 'dynamo' } as never,
+      }),
+    ).toThrow();
+  });
+
   it('defaults the batch cap and rejects duplicate keys or plain-text secrets', () => {
     expect(resolveHttpServerConfig({ apiKeys: [] }).maxBatchSize).toBe(
       DEFAULT_MAX_BATCH_SIZE,
