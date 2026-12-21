@@ -30,6 +30,7 @@ type AlgorithmStrategy = (
 ) => EvaluationOutcome;
 
 const ZERO = new Decimal(0);
+const ONE = new Decimal(1);
 const ONE_THOUSAND = new Decimal(1000);
 
 function validateRule(rule: QuotaRule): void {
@@ -64,6 +65,145 @@ function validateRule(rule: QuotaRule): void {
       );
     }
   }
+}
+
+/**
+ * Denial for a request whose cost exceeds the rule's capacity. It can never be
+ * admitted under the current rule, so no Retry-After is advertised and the
+ * partition state is left as it was.
+ */
+function denyCostExceedsCapacity(
+  capacity: number,
+  remaining: number,
+  nowMs: number,
+  resetAtMs: number,
+  nextPartitionState: PartitionRateLimitState,
+  weight: number,
+  auditEntries: AuditEntry[],
+  evaluatedIso: string,
+): EvaluationOutcome {
+  auditEntries.push({
+    step: 'QUOTA_DECISION',
+    code: 'DENIED_COST_EXCEEDS_CAPACITY',
+    message: `Request weight ${weight} exceeds capacity ${capacity}; it cannot be admitted under this rule.`,
+    timestamp: evaluatedIso,
+    metadata: {
+      weight,
+      capacity,
+      remaining,
+      retryAfterSeconds: null,
+    },
+  });
+  return {
+    allowed: false,
+    limit: capacity,
+    remaining,
+    resetAtMs,
+    resetAfterSeconds: Math.max(0, Math.ceil((resetAtMs - nowMs) / 1000)),
+    retryAfterSeconds: null,
+    nextPartitionState,
+    auditEntries,
+  };
+}
+
+/**
+ * Estimates units consumed under a prior state, expressed against the new rule.
+ * Token-bucket state holds no record of its old capacity, so consumption is
+ * measured against the new rule's capacity and elapsed refill is ignored
+ * (conservative). Window states decay against the new window length.
+ */
+function estimateConsumedUnits(
+  prior: PartitionRateLimitState,
+  rule: QuotaRule,
+  nowMs: number,
+): Decimal {
+  const windowMs = new Decimal(rule.windowSeconds).mul(ONE_THOUSAND);
+  switch (prior.algorithm) {
+    case 'TOKEN_BUCKET': {
+      const capacity = new Decimal(
+        rule.algorithm === 'TOKEN_BUCKET' ? rule.burstCapacity : rule.limit,
+      );
+      return Decimal.max(ZERO, capacity.minus(prior.tokens));
+    }
+    case 'FIXED_WINDOW': {
+      const elapsed = new Decimal(nowMs - prior.windowStartMs);
+      return elapsed.lt(windowMs) ? new Decimal(prior.count) : ZERO;
+    }
+    case 'SLIDING_WINDOW_COUNTER': {
+      const elapsed = new Decimal(nowMs - prior.currentWindowStartMs);
+      const current = new Decimal(prior.currentCount);
+      const previous = new Decimal(prior.previousCount);
+      if (elapsed.lt(windowMs)) {
+        const overlap = Decimal.min(
+          ONE,
+          Decimal.max(ZERO, ONE.minus(elapsed.div(windowMs))),
+        );
+        return current.plus(previous.mul(overlap));
+      }
+      if (elapsed.lt(windowMs.mul(2))) {
+        return current.mul(ONE.minus(elapsed.minus(windowMs).div(windowMs)));
+      }
+      return ZERO;
+    }
+  }
+}
+
+/**
+ * Converts state written under one algorithm into equivalent state for another,
+ * so changing a rule's algorithm does not hand callers a fresh quota.
+ */
+function migrateState(
+  prior: PartitionRateLimitState,
+  rule: QuotaRule,
+  nowMs: number,
+): { state: PartitionRateLimitState; audit: AuditEntry } {
+  const consumed = estimateConsumedUnits(prior, rule, nowMs);
+  const windowMs = rule.windowSeconds * 1000;
+  const alignedStartMs = Math.floor(nowMs / windowMs) * windowMs;
+
+  let state: PartitionRateLimitState;
+  switch (rule.algorithm) {
+    case 'TOKEN_BUCKET':
+      state = {
+        algorithm: 'TOKEN_BUCKET',
+        tokens: Decimal.max(
+          ZERO,
+          new Decimal(rule.burstCapacity).minus(consumed),
+        ).toFixed(),
+        lastRefillMs: nowMs,
+      };
+      break;
+    case 'FIXED_WINDOW':
+      state = {
+        algorithm: 'FIXED_WINDOW',
+        windowStartMs: alignedStartMs,
+        count: consumed.toFixed(),
+      };
+      break;
+    case 'SLIDING_WINDOW_COUNTER':
+      state = {
+        algorithm: 'SLIDING_WINDOW_COUNTER',
+        currentWindowStartMs: alignedStartMs,
+        currentCount: consumed.toFixed(),
+        previousCount: '0',
+      };
+      break;
+  }
+
+  return {
+    state,
+    audit: {
+      step: 'STATE_MIGRATION',
+      code: 'STATE_MIGRATED',
+      message: `Migrated ${prior.algorithm} state to ${rule.algorithm}, carrying ${consumed.toDecimalPlaces(6).toString()} consumed unit(s).`,
+      timestamp: formatUtcIsoTimestamp(nowMs),
+      metadata: {
+        fromAlgorithm: prior.algorithm,
+        toAlgorithm: rule.algorithm,
+        consumedUnits: Number(consumed.toDecimalPlaces(6).toString()),
+      },
+    },
+  };
 }
 
 function evaluateTokenBucket(
@@ -140,11 +280,29 @@ function evaluateTokenBucket(
       retryAfterSeconds: null,
       nextPartitionState: {
         algorithm: 'TOKEN_BUCKET',
-        tokens: nextTokens.toString(),
+        tokens: nextTokens.toFixed(),
         lastRefillMs: Math.max(lastRefillMs, nowMs),
       },
       auditEntries,
     };
+  }
+
+  if (weightDec.gt(capacity)) {
+    const remainingNow = Math.max(0, available.floor().toNumber());
+    return denyCostExceedsCapacity(
+      rule.burstCapacity,
+      remainingNow,
+      nowMs,
+      nowMs + Math.ceil(capacity.minus(available).div(refillRate).mul(ONE_THOUSAND).toNumber()),
+      {
+        algorithm: 'TOKEN_BUCKET',
+        tokens: available.toFixed(),
+        lastRefillMs: Math.max(lastRefillMs, nowMs),
+      },
+      weight,
+      auditEntries,
+      evaluatedIso,
+    );
   }
 
   const deficit = weightDec.minus(available);
@@ -183,7 +341,7 @@ function evaluateTokenBucket(
     retryAfterSeconds,
     nextPartitionState: {
       algorithm: 'TOKEN_BUCKET',
-      tokens: available.toString(),
+      tokens: available.toFixed(),
       lastRefillMs: Math.max(lastRefillMs, nowMs),
     },
     auditEntries,
@@ -197,12 +355,7 @@ function evaluateFixedWindow(
   weight: number,
 ): EvaluationOutcome {
   const windowMs = rule.windowSeconds * 1000;
-  const currentWindowStartMs = Math.floor(nowMs / windowMs) * windowMs;
-  const resetAtMs = currentWindowStartMs + windowMs;
-  const resetAfterSeconds = Math.max(
-    1,
-    Math.ceil((resetAtMs - nowMs) / 1000),
-  );
+  const alignedWindowStartMs = Math.floor(nowMs / windowMs) * windowMs;
   const limitDec = new Decimal(rule.limit);
   const weightDec = new Decimal(weight);
   const evaluatedIso = formatUtcIsoTimestamp(nowMs);
@@ -210,18 +363,39 @@ function evaluateFixedWindow(
   const prior: FixedWindowState | undefined =
     previousState?.algorithm === 'FIXED_WINDOW' ? previousState : undefined;
 
+  // A request whose timestamp falls before the stored window (late or
+  // out-of-order arrival) is charged against the newer stored window instead
+  // of rotating backwards and discarding that window's count.
+  const outOfOrder =
+    prior !== undefined && prior.windowStartMs > alignedWindowStartMs;
+  const currentWindowStartMs = outOfOrder
+    ? prior.windowStartMs
+    : alignedWindowStartMs;
+  const resetAtMs = currentWindowStartMs + windowMs;
+  const resetAfterSeconds = Math.max(
+    1,
+    Math.ceil((resetAtMs - nowMs) / 1000),
+  );
+
   const sameWindow =
     prior !== undefined && prior.windowStartMs === currentWindowStartMs;
   const currentCount = sameWindow ? new Decimal(prior.count) : ZERO;
   const projectedCount = currentCount.plus(weightDec);
+  const windowCode = outOfOrder
+    ? 'WINDOW_OUT_OF_ORDER'
+    : sameWindow
+      ? 'WINDOW_CONTINUED'
+      : 'WINDOW_ROTATED';
 
   const auditEntries: AuditEntry[] = [
     {
       step: 'FIXED_WINDOW_EVALUATION',
-      code: sameWindow ? 'WINDOW_CONTINUED' : 'WINDOW_ROTATED',
-      message: sameWindow
-        ? `Continuing fixed window starting at ${formatUtcIsoTimestamp(currentWindowStartMs)}.`
-        : `Started fixed window at ${formatUtcIsoTimestamp(currentWindowStartMs)}.`,
+      code: windowCode,
+      message: outOfOrder
+        ? `Late request charged to newer fixed window starting at ${formatUtcIsoTimestamp(currentWindowStartMs)}.`
+        : sameWindow
+          ? `Continuing fixed window starting at ${formatUtcIsoTimestamp(currentWindowStartMs)}.`
+          : `Started fixed window at ${formatUtcIsoTimestamp(currentWindowStartMs)}.`,
       timestamp: evaluatedIso,
       metadata: {
         currentCount: currentCount.toNumber(),
@@ -255,7 +429,7 @@ function evaluateFixedWindow(
       nextPartitionState: {
         algorithm: 'FIXED_WINDOW',
         windowStartMs: currentWindowStartMs,
-        count: projectedCount.toString(),
+        count: projectedCount.toFixed(),
       },
       auditEntries,
     };
@@ -265,6 +439,22 @@ function evaluateFixedWindow(
     0,
     limitDec.minus(currentCount).floor().toNumber(),
   );
+  if (weightDec.gt(limitDec)) {
+    return denyCostExceedsCapacity(
+      rule.limit,
+      remainingInt,
+      nowMs,
+      resetAtMs,
+      {
+        algorithm: 'FIXED_WINDOW',
+        windowStartMs: currentWindowStartMs,
+        count: currentCount.toFixed(),
+      },
+      weight,
+      auditEntries,
+      evaluatedIso,
+    );
+  }
   auditEntries.push({
     step: 'QUOTA_DECISION',
     code: 'DENIED_WINDOW_EXCEEDED',
@@ -286,7 +476,7 @@ function evaluateFixedWindow(
     nextPartitionState: {
       algorithm: 'FIXED_WINDOW',
       windowStartMs: currentWindowStartMs,
-      count: currentCount.toString(),
+      count: currentCount.toFixed(),
     },
     auditEntries,
   };
@@ -387,18 +577,34 @@ function evaluateSlidingWindowCounter(
       nextPartitionState: {
         algorithm: 'SLIDING_WINDOW_COUNTER',
         currentWindowStartMs,
-        currentCount: nextCurrent.toString(),
-        previousCount: previousCount.toString(),
+        currentCount: nextCurrent.toFixed(),
+        previousCount: previousCount.toFixed(),
       },
       auditEntries,
     };
   }
 
+  if (weightDec.gt(limitDec)) {
+    return denyCostExceedsCapacity(
+      rule.limit,
+      Math.max(0, limitDec.minus(effectiveBefore).floor().toNumber()),
+      nowMs,
+      resetAtMs,
+      {
+        algorithm: 'SLIDING_WINDOW_COUNTER',
+        currentWindowStartMs,
+        currentCount: currentCount.toFixed(),
+        previousCount: previousCount.toFixed(),
+      },
+      weight,
+      auditEntries,
+      evaluatedIso,
+    );
+  }
+
   // Compute exact Retry-After using linear decay of previousCount (and currentCount across boundary if needed)
   let retryAfterSeconds: number;
-  if (weightDec.gt(limitDec)) {
-    retryAfterSeconds = rule.windowSeconds;
-  } else if (
+  if (
     previousCount.gt(ZERO) &&
     currentCount.plus(weightDec).lte(limitDec)
   ) {
@@ -445,8 +651,8 @@ function evaluateSlidingWindowCounter(
     nextPartitionState: {
       algorithm: 'SLIDING_WINDOW_COUNTER',
       currentWindowStartMs,
-      currentCount: currentCount.toString(),
-      previousCount: previousCount.toString(),
+      currentCount: currentCount.toFixed(),
+      previousCount: previousCount.toFixed(),
     },
     auditEntries,
   };
@@ -474,6 +680,14 @@ export class QuotaEvaluator {
         `Unsupported rate-limit algorithm: ${String(rule.algorithm)}.`,
         'algorithm',
       );
+    }
+    if (previousState && previousState.algorithm !== rule.algorithm) {
+      const migrated = migrateState(previousState, rule, nowMs);
+      const outcome = strategy(rule, migrated.state, nowMs, weight);
+      return {
+        ...outcome,
+        auditEntries: [migrated.audit, ...outcome.auditEntries],
+      };
     }
     return strategy(rule, previousState, nowMs, weight);
   }
