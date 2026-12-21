@@ -3,7 +3,10 @@ import {
   EMPTY_STATE_SNAPSHOT,
   QuotaPolicyEngine,
 } from '../domain/index.js';
-import type { QuotaReplayDiffResult } from '../domain/index.js';
+import type {
+  QuotaPolicyConfig,
+  QuotaReplayDiffResult,
+} from '../domain/index.js';
 import {
   ReplayQuotaDiffInputSchema,
   resolvePolicyInput,
@@ -12,16 +15,21 @@ import type { ReplayQuotaDiffInput } from './schemas.js';
 
 export class ReplayQuotaDiffUseCase {
   private readonly engine: QuotaPolicyEngine;
+  private readonly basePolicy: QuotaPolicyConfig;
 
-  constructor(engine = new QuotaPolicyEngine()) {
+  constructor(
+    engine = new QuotaPolicyEngine(),
+    basePolicy: QuotaPolicyConfig = DEFAULT_POLICY_CONFIG,
+  ) {
     this.engine = engine;
+    this.basePolicy = basePolicy;
   }
 
   public execute(rawInput: ReplayQuotaDiffInput): QuotaReplayDiffResult {
     const parsed = ReplayQuotaDiffInputSchema.parse(rawInput);
     const baselinePolicy = resolvePolicyInput(
       parsed.baselinePolicy,
-      DEFAULT_POLICY_CONFIG,
+      this.basePolicy,
     );
     const candidatePolicy = resolvePolicyInput(
       parsed.candidatePolicy,
