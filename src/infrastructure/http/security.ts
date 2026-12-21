@@ -27,6 +27,16 @@ export const ApiKeyConfigSchema = z.object({
   allowPolicyOverrides: z.boolean().optional(),
 });
 
+export const StateStoreConfigSchema = z.discriminatedUnion('driver', [
+  /** Per-process state. Fine for one instance; each instance keeps its own counts. */
+  z.object({ driver: z.literal('memory') }),
+  /** Shared state in Redis. The URL comes from the REDIS_URL environment variable. */
+  z.object({
+    driver: z.literal('redis'),
+    keyPrefix: z.string().min(1).optional(),
+  }),
+]);
+
 export const HttpServerConfigSchema = z
   .object({
     /** Server-owned policy. Defaults to the built-in tier presets. */
@@ -36,6 +46,8 @@ export const HttpServerConfigSchema = z
     apiKeys: z.array(ApiKeyConfigSchema),
     /** Maximum number of requests accepted by /batch and /replay-diff. */
     maxBatchSize: z.number().int().positive().max(HARD_MAX_BATCH_SIZE).optional(),
+    /** Where /v1/quotas/check keeps rate-limit state. Defaults to memory. */
+    stateStore: StateStoreConfigSchema.optional(),
   })
   .superRefine((cfg, ctx) => {
     const ids = new Set<string>();
@@ -61,6 +73,7 @@ export const HttpServerConfigSchema = z
   });
 
 export type ApiKeyConfig = z.infer<typeof ApiKeyConfigSchema>;
+export type StateStoreConfig = z.infer<typeof StateStoreConfigSchema>;
 export type HttpServerConfig = z.input<typeof HttpServerConfigSchema>;
 
 export interface ResolvedHttpServerConfig {
@@ -68,6 +81,7 @@ export interface ResolvedHttpServerConfig {
   readonly tenantTiers: Readonly<Record<string, QuotaTier>>;
   readonly apiKeys: readonly ApiKeyConfig[];
   readonly maxBatchSize: number;
+  readonly stateStore: StateStoreConfig;
 }
 
 export function resolveHttpServerConfig(
@@ -79,6 +93,7 @@ export function resolveHttpServerConfig(
     tenantTiers: parsed.tenantTiers ?? {},
     apiKeys: parsed.apiKeys,
     maxBatchSize: parsed.maxBatchSize ?? DEFAULT_MAX_BATCH_SIZE,
+    stateStore: parsed.stateStore ?? { driver: 'memory' },
   };
 }
 
@@ -190,6 +205,33 @@ export function authorizeQuotaBody(
           message: `at most ${config.maxBatchSize} requests per call`,
         },
       ],
+    );
+  }
+
+  // /check runs against server-owned state at server time; the caller may send neither.
+  if (endpoint === 'check') {
+    if (body.state !== undefined) {
+      return forbidden(
+        instance,
+        'Rate-limit state is server-owned; send the request without state.',
+        'state',
+      );
+    }
+    if (isObject(body.request) && body.request.timestamp !== undefined) {
+      return forbidden(
+        instance,
+        'The server stamps live checks with its own clock; send the request without timestamp.',
+        'request.timestamp',
+      );
+    }
+  } else if (
+    !principal.allowPolicyOverrides &&
+    body.initialState !== undefined
+  ) {
+    return forbidden(
+      instance,
+      'initialState is only accepted from keys with allowPolicyOverrides.',
+      'initialState',
     );
   }
 
