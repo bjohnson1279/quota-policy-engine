@@ -21,8 +21,9 @@ export const ApiKeyConfigSchema = z.object({
   /** When set, the key may only evaluate requests for this tenant. */
   tenantId: z.string().min(1).optional(),
   /**
-   * Allows the caller to send a `policy` patch, a `baselinePolicy`, or per-request
-   * `override` objects. Off by default: meant for trusted operators and simulations only.
+   * Allows the caller to send a `policy` patch, a `baselinePolicy`, per-request
+   * `override` objects, or an `initialState` to the simulation endpoints (/batch and
+   * /replay-diff). Never applies to /check, which always runs the server policy.
    */
   allowPolicyOverrides: z.boolean().optional(),
 });
@@ -235,13 +236,20 @@ export function authorizeQuotaBody(
     );
   }
 
-  if (!principal.allowPolicyOverrides) {
+  // Live checks always run under the server policy. Policy patches and inline
+  // overrides are a simulation feature, even for allowPolicyOverrides keys.
+  const liveCheck = endpoint === 'check';
+  const mayOverride = principal.allowPolicyOverrides && !liveCheck;
+
+  if (!mayOverride) {
     const policyField =
       endpoint === 'replay-diff' ? 'baselinePolicy' : 'policy';
     if (body[policyField] !== undefined) {
       return forbidden(
         instance,
-        `${policyField} is server-owned; this API key may not supply it.`,
+        liveCheck
+          ? 'policy is server-owned on live checks; use /batch or /replay-diff to simulate a policy.'
+          : `${policyField} is server-owned; this API key may not supply it.`,
         policyField,
       );
     }
@@ -254,10 +262,12 @@ export function authorizeQuotaBody(
     }
     const at = endpoint === 'check' ? requestsPath : `${requestsPath}.${i}`;
 
-    if (!principal.allowPolicyOverrides && req.override !== undefined) {
+    if (!mayOverride && req.override !== undefined) {
       return forbidden(
         instance,
-        'Inline overrides are disabled for this API key.',
+        liveCheck
+          ? 'Inline overrides are not accepted on live checks; use /batch or /replay-diff to simulate one.'
+          : 'Inline overrides are disabled for this API key.',
         `${at}.override`,
       );
     }

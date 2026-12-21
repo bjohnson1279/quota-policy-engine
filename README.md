@@ -54,7 +54,7 @@ console.log(decision.statusCode, decision.remaining, decision.policyDigest);
 
 The three `/v1/quotas/*` routes require an API key (`Authorization: Bearer <key>` or `X-Api-Key: <key>`); `/health`, `/tiers` and `/docs` stay open. With no keys configured every `/v1` route answers `401`.
 
-Policy is server-owned. The server evaluates against the policy in its config file, and by default refuses (`403`) a request that brings its own `policy`, a replay `baselinePolicy`, or a per-request `override`. Only a key with `allowPolicyOverrides: true` may send those. `candidatePolicy` on `/replay-diff` is always allowed, since that route only projects what a candidate would do.
+Policy is server-owned. `/check` always runs the policy in the config file and refuses (`403`) a `policy` patch or a per-request `override` from every key. On the simulation endpoints, `/batch` and `/replay-diff`, a key with `allowPolicyOverrides: true` may send a `policy` patch, a replay `baselinePolicy`, per-request `override`s and an `initialState`; other keys get `403`. `candidatePolicy` on `/replay-diff` is always allowed, since that route only projects what a candidate would do.
 
 A key may be bound to one `tenantId`; it is then refused for any other tenant. `tenantTiers` assigns tenants to tiers on the server; a request claiming a different tier for a listed tenant is refused.
 

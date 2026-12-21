@@ -100,6 +100,25 @@ describe('CheckQuotaUseCase with server-owned state', () => {
     expect(remaining).toEqual([4, 3, 2, 1, 0, 0]);
   });
 
+  it('ignores policy and inline overrides handed to it directly', async () => {
+    const useCase = new CheckQuotaUseCase({
+      store: new InMemoryQuotaStateStore({ clock: () => T0 }),
+      clock: () => T0,
+    });
+    const decision = await useCase.execute({
+      request: {
+        tenantId: 'direct',
+        route: 'POST /v1/jobs',
+        tier: 'FREE',
+        weight: 100,
+        override: { burstCapacity: 1e9 },
+      },
+      policy: { tiers: { FREE: { burstCapacity: 1e9 } } },
+    } as unknown as CheckQuotaInput);
+    expect(decision.allowed).toBe(false);
+    expect(decision.limit).toBe(FREE_BURST);
+  });
+
   it('grants exactly the burst to 50 concurrent HTTP checks on one instance', async () => {
     const app = await buildHttpServer({
       config: { apiKeys: [{ id: 'k', keySha256: hashApiKey('k') }] },
