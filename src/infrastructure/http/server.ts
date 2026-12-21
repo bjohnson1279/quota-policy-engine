@@ -8,14 +8,18 @@ import type {
 import swagger from '@fastify/swagger';
 import swaggerUi from '@fastify/swagger-ui';
 import {
+  CheckQuotaUseCase,
   EvaluateQuotaUseCase,
+  QuotaStateConflictError,
   ReplayQuotaDiffUseCase,
 } from '../../application/index.js';
 import type {
+  CheckQuotaInput,
   EvaluateQuotaBatchInput,
-  EvaluateQuotaInput,
+  QuotaStateStore,
   ReplayQuotaDiffInput,
 } from '../../application/index.js';
+import { InMemoryQuotaStateStore } from '../state/index.js';
 import type { QuotaDecision } from '../../domain/index.js';
 import {
   buildProblemDetails,
@@ -45,6 +49,15 @@ export interface HttpServerDependencies {
   readonly evaluateQuotaUseCase?: EvaluateQuotaUseCase;
   readonly replayQuotaDiffUseCase?: ReplayQuotaDiffUseCase;
   readonly logger?: boolean;
+  /**
+   * Where /v1/quotas/check keeps state. Defaults to a per-process in-memory store,
+   * which the server closes with itself; a store passed in is left for the caller to close.
+   */
+  readonly stateStore?: QuotaStateStore;
+  /** Epoch milliseconds used to stamp live checks. Defaults to Date.now. */
+  readonly clock?: () => number;
+  /** Compare-and-swap attempts per check before answering 503. */
+  readonly maxCasAttempts?: number;
   /**
    * Trust-boundary configuration: server-owned policy, tenant tiers, API keys and
    * batch limits. With no API keys configured every /v1 route answers 401.
@@ -113,9 +126,25 @@ export async function buildHttpServer(
     deps.replayQuotaDiffUseCase ??
     new ReplayQuotaDiffUseCase(undefined, config.policy);
 
+  const ownsStateStore = deps.stateStore === undefined;
+  const stateStore =
+    deps.stateStore ?? new InMemoryQuotaStateStore({ clock: deps.clock });
+  const checkQuotaUseCase = new CheckQuotaUseCase({
+    store: stateStore,
+    basePolicy: config.policy,
+    clock: deps.clock,
+    maxAttempts: deps.maxCasAttempts,
+  });
+
   const app = Fastify({
     logger: deps.logger ?? false,
   });
+
+  if (ownsStateStore) {
+    app.addHook('onClose', async () => {
+      await stateStore.close();
+    });
+  }
 
   await app.register(swagger, {
     openapi: {
@@ -123,7 +152,7 @@ export async function buildHttpServer(
       info: {
         title: 'Quota Policy Engine API',
         description:
-          'Stateless, deterministic, clock-injected rate-limiting and quota policy evaluation API.',
+          'Rate-limiting and quota policy API. /v1/quotas/check enforces limits against server-owned state; /batch and /replay-diff are stateless simulations.',
         version: '1.0.0',
       },
       tags: [
@@ -149,6 +178,9 @@ export async function buildHttpServer(
 
   app.setErrorHandler((err, request, reply) => {
     const problem = mapErrorToProblemDetails(err, request.url);
+    if (err instanceof QuotaStateConflictError) {
+      reply.header('Retry-After', '1');
+    }
     reply
       .code(problem.status)
       .type('application/problem+json')
@@ -214,15 +246,18 @@ export async function buildHttpServer(
       schema: {
         tags: ['Quotas'],
         security: [{ bearerAuth: [] }, { apiKeyHeader: [] }],
-        summary: 'Evaluate a single quota request against policy and state snapshot',
+        summary:
+          'Check and consume quota for one request against server-owned state, at server time',
       },
     },
     async (request, reply) => {
-      const decision = evaluateQuotaUseCase.execute(
-        request.body as EvaluateQuotaInput,
+      const decision = await checkQuotaUseCase.execute(
+        request.body as CheckQuotaInput,
       );
       applyRateLimitHeaders(reply, decision);
-      return reply.code(decision.statusCode).send(decision);
+      // State lives on the server; echoing it back would only invite clients to resend it.
+      const { nextState: _nextState, ...publicDecision } = decision;
+      return reply.code(decision.statusCode).send(publicDecision);
     },
   );
 
@@ -233,7 +268,8 @@ export async function buildHttpServer(
       schema: {
         tags: ['Quotas'],
         security: [{ bearerAuth: [] }, { apiKeyHeader: [] }],
-        summary: 'Evaluate an ordered sequence of quota requests deterministically',
+        summary:
+          'Simulate an ordered sequence of quota requests; consumes no live quota',
       },
     },
     async (request, reply) => {
