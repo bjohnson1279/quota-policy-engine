@@ -1,6 +1,12 @@
 import { readFileSync } from 'node:fs';
+import type { QuotaStateStore } from '../../application/index.js';
+import {
+  InMemoryQuotaStateStore,
+  RedisQuotaStateStore,
+} from '../state/index.js';
 import { buildHttpServer } from './server.js';
 import { HttpServerConfigSchema } from './security.js';
+import type { StateStoreConfig } from './security.js';
 
 const port = Number(process.env.PORT ?? 3000);
 const host = process.env.HOST ?? '127.0.0.1';
@@ -23,5 +29,31 @@ function loadConfig() {
   return config;
 }
 
-const app = await buildHttpServer({ logger: true, config: loadConfig() });
+function buildStateStore(config: StateStoreConfig | undefined): QuotaStateStore {
+  if (config?.driver === 'redis') {
+    const url = process.env.REDIS_URL;
+    if (!url) {
+      throw new Error('stateStore.driver is "redis" but REDIS_URL is not set.');
+    }
+    return new RedisQuotaStateStore({ url, keyPrefix: config.keyPrefix });
+  }
+  return new InMemoryQuotaStateStore();
+}
+
+const config = loadConfig();
+const stateStore = buildStateStore(config.stateStore);
+const app = await buildHttpServer({ logger: true, config, stateStore });
+app.addHook('onClose', async () => {
+  await stateStore.close();
+});
+if ((config.stateStore?.driver ?? 'memory') === 'memory') {
+  app.log.warn(
+    'Quota state is in memory: it is lost on restart and not shared between instances. Set stateStore.driver to "redis" to run more than one instance.',
+  );
+}
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  process.once(signal, () => {
+    void app.close().then(() => process.exit(0));
+  });
+}
 await app.listen({ port, host });
