@@ -2,6 +2,7 @@ import { z } from 'zod';
 import {
   DEFAULT_POLICY_CONFIG,
   DomainValidationError,
+  isUnambiguousTenantId,
   parseUtcIsoTimestamp,
 } from '../domain/index.js';
 import type {
@@ -100,23 +101,28 @@ export const QuotaPolicyInputSchema = z.union([
   QuotaPolicyPatchSchema,
 ]);
 
+/** Non-negative decimal string; exponent notation is accepted for state written by older versions. */
+const DecimalStringSchema = z
+  .string()
+  .regex(/^\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/, 'must be a non-negative decimal string');
+
 export const TokenBucketStateSchema = z.object({
   algorithm: z.literal('TOKEN_BUCKET'),
-  tokens: z.string().regex(/^\d+(?:\.\d+)?$/),
+  tokens: DecimalStringSchema,
   lastRefillMs: z.number().finite().nonnegative(),
 });
 
 export const FixedWindowStateSchema = z.object({
   algorithm: z.literal('FIXED_WINDOW'),
   windowStartMs: z.number().finite().nonnegative(),
-  count: z.string().regex(/^\d+(?:\.\d+)?$/),
+  count: DecimalStringSchema,
 });
 
 export const SlidingWindowCounterStateSchema = z.object({
   algorithm: z.literal('SLIDING_WINDOW_COUNTER'),
   currentWindowStartMs: z.number().finite().nonnegative(),
-  currentCount: z.string().regex(/^\d+(?:\.\d+)?$/),
-  previousCount: z.string().regex(/^\d+(?:\.\d+)?$/),
+  currentCount: DecimalStringSchema,
+  previousCount: DecimalStringSchema,
 });
 
 export const PartitionRateLimitStateSchema = z.discriminatedUnion('algorithm', [
@@ -131,7 +137,10 @@ export const RateLimitStateSnapshotSchema = z.object({
 
 export const QuotaRequestSchema = z.object({
   requestId: z.string().min(1).optional(),
-  tenantId: z.string().min(1),
+  tenantId: z
+    .string()
+    .min(1)
+    .refine(isUnambiguousTenantId, 'tenantId must not contain "::" or end with ":"'),
   route: z.string().min(1),
   tier: QuotaTierSchema,
   timestamp: UtcIsoTimestampSchema,
