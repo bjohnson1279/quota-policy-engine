@@ -371,6 +371,55 @@ describe('HTTP trust boundary', () => {
     });
   });
 
+  describe('operator-defined tiers', () => {
+    const GOLD = {
+      algorithm: 'TOKEN_BUCKET' as const,
+      limit: 30,
+      windowSeconds: 60,
+      burstCapacity: 2,
+    };
+    const goldConfig = {
+      apiKeys: [{ id: 'k', keySha256: hashApiKey(SERVICE_KEY) }],
+      policy: { policyId: 'prod', version: '1', tiers: { GOLD } },
+      tenantTiers: { acme: 'GOLD' },
+    };
+
+    it('enforces, pins and lists a tier that exists only in the config', async () => {
+      const server = await buildHttpServer({ config: goldConfig });
+      const check = (request: Record<string, unknown>) =>
+        server.inject({
+          method: 'POST',
+          url: '/v1/quotas/check',
+          headers: bearer(SERVICE_KEY),
+          payload: { request: freeRequest(request) },
+        });
+
+      const statuses = [];
+      for (let i = 0; i < 3; i += 1) {
+        statuses.push((await check({ tier: 'GOLD' })).statusCode);
+      }
+      expect(statuses).toEqual([200, 200, 429]);
+      expect((await check({ tier: 'FREE' })).statusCode).toBe(403);
+
+      const dropped = await check({ tenantId: 'newco', tier: 'FREE' });
+      expect(dropped.statusCode).toBe(400);
+      expect(dropped.json().errors[0]).toMatchObject({ path: 'tier', code: 'UNKNOWN_TIER' });
+
+      const listed = (await server.inject({ method: 'GET', url: '/tiers' })).json();
+      expect(listed.tiers.map((t: { tier: string }) => t.tier)).toEqual(['GOLD']);
+      await server.close();
+    });
+
+    it.each([
+      ['a configured policy', goldConfig.policy],
+      ['the default policy', undefined],
+    ])('refuses to start when tenantTiers names a tier missing from %s', (_l, policy) => {
+      expect(() =>
+        resolveHttpServerConfig({ ...goldConfig, policy, tenantTiers: { bigco: 'GLOD' } }),
+      ).toThrow(/bigco.*GLOD|GLOD.*bigco/s);
+    });
+  });
+
   describe('server-owned state', () => {
     it('refuses caller-supplied state on /check, even from an operator key', async () => {
       for (const key of [SERVICE_KEY, ADMIN_KEY]) {
