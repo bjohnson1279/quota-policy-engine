@@ -1,4 +1,8 @@
-export type QuotaTier = 'FREE' | 'PRO' | 'ENTERPRISE';
+/** Tiers that ship with the default policy. */
+export type BuiltInQuotaTier = 'FREE' | 'PRO' | 'ENTERPRISE';
+
+/** A tier name: any key of the policy's `tiers`. */
+export type QuotaTier = string;
 
 export type RateLimitAlgorithm =
   | 'TOKEN_BUCKET'
@@ -31,6 +35,7 @@ export interface TierPreset {
 export interface QuotaPolicyConfig {
   readonly policyId: string;
   readonly version: string;
+  /** The tiers that exist under this policy, keyed by name. */
   readonly tiers: Readonly<Record<QuotaTier, QuotaRule>>;
   /** Route-specific overrides keyed by route identifier (e.g. 'POST /v1/export'). */
   readonly routeOverrides?: Readonly<Record<string, QuotaRuleOverride>>;

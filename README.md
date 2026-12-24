@@ -81,8 +81,15 @@ Start the server with `QPE_CONFIG_FILE` pointing at a JSON file:
 
 ```json
 {
-  "policy": { "policyId": "prod", "version": "1", "tiers": { "FREE": { "...": "..." }, "PRO": {}, "ENTERPRISE": {} } },
-  "tenantTiers": { "acme": "FREE", "bigco": "ENTERPRISE" },
+  "policy": {
+    "policyId": "prod",
+    "version": "1",
+    "tiers": {
+      "FREE": { "algorithm": "TOKEN_BUCKET", "limit": 10, "windowSeconds": 60, "burstCapacity": 5 },
+      "GOLD": { "algorithm": "TOKEN_BUCKET", "limit": 300, "windowSeconds": 60, "burstCapacity": 50 }
+    }
+  },
+  "tenantTiers": { "acme": "FREE", "bigco": "GOLD" },
   "maxBatchSize": 1000,
   "stateStore": { "driver": "redis" },
   "apiKeys": [
@@ -93,7 +100,19 @@ Start the server with `QPE_CONFIG_FILE` pointing at a JSON file:
 }
 ```
 
-`policy` is optional and defaults to the built-in tier presets. Only key hashes are stored; to hash a key:
+`policy` is optional and defaults to the built-in tier presets.
+
+### Defining tiers
+
+The keys of `policy.tiers` are the tiers that exist; add, rename or drop them without a code change. The list is complete as written: the built-in `FREE`, `PRO` and `ENTERPRISE` are not added to it, so include them if callers still use them. Names are case-sensitive, 1-64 letters, digits, `.`, `_` or `-`, starting with a letter or digit.
+
+- A request for a tier the policy does not define gets `400` with code `UNKNOWN_TIER`.
+- The server refuses to start if `tenantTiers` names a tier the policy does not define.
+- `GET /tiers` lists the configured tiers and their limits. It needs no API key, so keep confidential names out of tier names.
+
+A policy patch (`policy`, `baselinePolicy` or `candidatePolicy` in a request, and the library's `policy`) merges by tier name instead. It can adjust some fields of an existing tier or add a tier with a complete rule, but it cannot remove one. A partial rule for a tier that does not exist gets `400` with code `INCOMPLETE_TIER_RULE`.
+
+Only key hashes are stored; to hash a key:
 
 ```bash
 node -e "console.log(require('crypto').createHash('sha256').update(process.argv[1]).digest('hex'))" "$API_KEY"

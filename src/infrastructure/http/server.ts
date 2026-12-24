@@ -233,7 +233,7 @@ export async function buildHttpServer(
     {
       schema: {
         tags: ['System'],
-        summary: 'List built-in quota tier presets (FREE, PRO, ENTERPRISE)',
+        summary: 'List the quota tiers defined by the policy in force',
       },
     },
     async () => evaluateQuotaUseCase.listTiers(),

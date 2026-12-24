@@ -93,7 +93,7 @@ export function createMcpServer(deps: McpToolDependencies = {}): McpServer {
 
   server.tool(
     'simulate_rate_limit_trace',
-    'Simulate an ordered sequence of timestamped quota requests against a policy and optional initial state snapshot.',
+    'Simulate an ordered sequence of timestamped quota requests against a policy and optional initial state snapshot. The policy may define its own tiers.',
     {
       requests: z.array(QuotaRequestSchema).min(1),
       policy: QuotaPolicyInputSchema.optional(),

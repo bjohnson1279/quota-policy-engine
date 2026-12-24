@@ -9,10 +9,15 @@ import type {
   QuotaPolicyConfig,
   QuotaRule,
   QuotaRuleOverride,
-  QuotaTier,
 } from '../domain/index.js';
 
-export const QuotaTierSchema = z.enum(['FREE', 'PRO', 'ENTERPRISE']);
+/** A tier name. Whether the tier exists depends on the policy in force. */
+export const QuotaTierSchema = z
+  .string()
+  .regex(
+    /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/,
+    'tier names are 1-64 letters, digits, ".", "_" or "-", starting with a letter or digit',
+  );
 
 export const RateLimitAlgorithmSchema = z.enum([
   'TOKEN_BUCKET',
@@ -67,11 +72,9 @@ export const QuotaRuleOverrideSchema = QuotaRuleSchema.partial();
 export const QuotaPolicyConfigSchema = z.object({
   policyId: z.string().min(1),
   version: z.string().min(1),
-  tiers: z.object({
-    FREE: QuotaRuleSchema,
-    PRO: QuotaRuleSchema,
-    ENTERPRISE: QuotaRuleSchema,
-  }),
+  tiers: z
+    .record(QuotaTierSchema, QuotaRuleSchema)
+    .refine((tiers) => Object.keys(tiers).length > 0, 'at least one tier is required'),
   routeOverrides: z.record(z.string().min(1), QuotaRuleOverrideSchema).optional(),
   tenantOverrides: z.record(z.string().min(1), QuotaRuleOverrideSchema).optional(),
   tenantRouteOverrides: z
@@ -82,13 +85,7 @@ export const QuotaPolicyConfigSchema = z.object({
 export const QuotaPolicyPatchSchema = z.object({
   policyId: z.string().min(1).optional(),
   version: z.string().min(1).optional(),
-  tiers: z
-    .object({
-      FREE: QuotaRuleOverrideSchema.optional(),
-      PRO: QuotaRuleOverrideSchema.optional(),
-      ENTERPRISE: QuotaRuleOverrideSchema.optional(),
-    })
-    .optional(),
+  tiers: z.record(QuotaTierSchema, QuotaRuleOverrideSchema.optional()).optional(),
   routeOverrides: z.record(z.string().min(1), QuotaRuleOverrideSchema).optional(),
   tenantOverrides: z.record(z.string().min(1), QuotaRuleOverrideSchema).optional(),
   tenantRouteOverrides: z
@@ -187,6 +184,34 @@ function mergeRule(base: QuotaRule, patch?: QuotaRuleOverride): QuotaRule {
   };
 }
 
+function mergeTier(
+  tier: string,
+  base: QuotaRule | undefined,
+  patch: QuotaRuleOverride,
+): QuotaRule {
+  if (base) {
+    return mergeRule(base, patch);
+  }
+  const { algorithm, limit, windowSeconds, burstCapacity } = patch;
+  if (
+    algorithm === undefined ||
+    limit === undefined ||
+    windowSeconds === undefined ||
+    burstCapacity === undefined
+  ) {
+    throw new DomainValidationError(
+      'INCOMPLETE_TIER_RULE',
+      `Tier "${tier}" is not in the base policy, so its rule needs algorithm, limit, windowSeconds and burstCapacity.`,
+      `tiers.${tier}`,
+    );
+  }
+  return { ...patch, algorithm, limit, windowSeconds, burstCapacity };
+}
+
+/**
+ * Applies a policy input on top of a base policy. Tiers merge by name: the input can
+ * adjust a base tier or add a new one, but never removes one.
+ */
 export function resolvePolicyInput(
   input: QuotaPolicyInput | undefined,
   base: QuotaPolicyConfig = DEFAULT_POLICY_CONFIG,
@@ -195,11 +220,13 @@ export function resolvePolicyInput(
     return base;
   }
 
-  const tiers: Record<QuotaTier, QuotaRule> = {
-    FREE: mergeRule(base.tiers.FREE, input.tiers?.FREE),
-    PRO: mergeRule(base.tiers.PRO, input.tiers?.PRO),
-    ENTERPRISE: mergeRule(base.tiers.ENTERPRISE, input.tiers?.ENTERPRISE),
-  };
+  const tiers: Record<string, QuotaRule> = { ...base.tiers };
+  for (const [tier, patch] of Object.entries(input.tiers ?? {})) {
+    if (patch) {
+      const existing = Object.hasOwn(tiers, tier) ? tiers[tier] : undefined;
+      tiers[tier] = mergeTier(tier, existing, patch);
+    }
+  }
 
   return {
     policyId: input.policyId ?? base.policyId,
