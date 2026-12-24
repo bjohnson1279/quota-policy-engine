@@ -121,6 +121,16 @@ export interface QuotaDecision {
   readonly auditTrace: readonly AuditEntry[];
 }
 
+/**
+ * A decision inside a sequence. It carries only the state of the partition it
+ * touched, because a full snapshot per decision makes batches quadratic in time,
+ * memory and response size. The full snapshot is `QuotaSequenceResult.finalState`.
+ */
+export interface QuotaSequenceDecision extends Omit<QuotaDecision, 'nextState'> {
+  /** State of `partitionKey` after this decision. */
+  readonly nextPartitionState: PartitionRateLimitState;
+}
+
 export interface QuotaSequenceSummary {
   readonly totalRequests: number;
   readonly allowedCount: number;
@@ -132,7 +142,7 @@ export interface QuotaSequenceSummary {
 
 export interface QuotaSequenceResult {
   readonly policyDigest: string;
-  readonly decisions: readonly QuotaDecision[];
+  readonly decisions: readonly QuotaSequenceDecision[];
   readonly finalState: RateLimitStateSnapshot;
   readonly summary: QuotaSequenceSummary;
 }
@@ -165,6 +175,6 @@ export interface QuotaReplayDiffResult {
     readonly acceptanceRateDelta: number;
   };
   readonly changedDecisions: readonly QuotaDiffDecisionChange[];
-  readonly baselineDecisions: readonly QuotaDecision[];
-  readonly candidateDecisions: readonly QuotaDecision[];
+  readonly baselineDecisions: readonly QuotaSequenceDecision[];
+  readonly candidateDecisions: readonly QuotaSequenceDecision[];
 }

@@ -8,6 +8,7 @@ import {
 } from './timestamp.js';
 import type {
   AuditEntry,
+  PartitionRateLimitState,
   QuotaDecision,
   QuotaDiffDecisionChange,
   QuotaPolicyConfig,
@@ -15,6 +16,7 @@ import type {
   QuotaRequest,
   QuotaRule,
   QuotaRuleOverride,
+  QuotaSequenceDecision,
   QuotaSequenceResult,
   QuotaSequenceSummary,
   RateLimitStateSnapshot,
@@ -59,7 +61,7 @@ function mergeOverride(
 }
 
 function summarizeDecisions(
-  decisions: readonly QuotaDecision[],
+  decisions: readonly QuotaSequenceDecision[],
 ): QuotaSequenceSummary {
   const totalRequests = decisions.length;
   let allowedCount = 0;
@@ -158,6 +160,32 @@ export class QuotaPolicyEngine {
     state: RateLimitStateSnapshot = EMPTY_STATE_SNAPSHOT,
     requestIndex = 0,
   ): QuotaDecision {
+    const { nextPartitionState, ...decision } = this.evaluateStep(
+      request,
+      policy,
+      this.computePolicyDigest(policy),
+      state.partitions,
+      requestIndex,
+    );
+    return {
+      ...decision,
+      nextState: {
+        partitions: {
+          ...state.partitions,
+          [decision.partitionKey]: nextPartitionState,
+        },
+      },
+    };
+  }
+
+  /** Evaluates one request without copying the snapshot it reads from. */
+  private evaluateStep(
+    request: QuotaRequest,
+    policy: QuotaPolicyConfig,
+    policyDigest: string,
+    partitions: RateLimitStateSnapshot['partitions'],
+    requestIndex: number,
+  ): QuotaSequenceDecision {
     if (!request.tenantId || request.tenantId.trim().length === 0) {
       throw new DomainValidationError(
         'INVALID_TENANT_ID',
@@ -186,7 +214,6 @@ export class QuotaPolicyEngine {
       request.weight ?? resolved.rule.defaultWeight ?? 1,
       'weight',
     );
-    const policyDigest = this.computePolicyDigest(policy);
     const requestId = request.requestId ?? `req-${requestIndex + 1}`;
 
     const resolutionAudit: AuditEntry = {
@@ -210,20 +237,13 @@ export class QuotaPolicyEngine {
       },
     };
 
-    const previousPartitionState = state.partitions[resolved.partitionKey];
+    const previousPartitionState = partitions[resolved.partitionKey];
     const outcome = this.evaluator.evaluate(
       resolved.rule,
       previousPartitionState,
       parsedTs.epochMs,
       weight,
     );
-
-    const nextState: RateLimitStateSnapshot = {
-      partitions: {
-        ...state.partitions,
-        [resolved.partitionKey]: outcome.nextPartitionState,
-      },
-    };
 
     return {
       requestId,
@@ -240,7 +260,7 @@ export class QuotaPolicyEngine {
       retryAfterSeconds: outcome.retryAfterSeconds,
       costApplied: weight,
       evaluatedAt: parsedTs.normalizedUtc,
-      nextState,
+      nextPartitionState: outcome.nextPartitionState,
       auditTrace: [resolutionAudit, ...outcome.auditEntries],
     };
   }
@@ -251,20 +271,30 @@ export class QuotaPolicyEngine {
     initialState: RateLimitStateSnapshot = EMPTY_STATE_SNAPSHOT,
   ): QuotaSequenceResult {
     const policyDigest = this.computePolicyDigest(policy);
-    const decisions: QuotaDecision[] = [];
-    let currentState = initialState;
+    const decisions: QuotaSequenceDecision[] = [];
+    // One private copy, updated in place, so each step costs the same however
+    // many partitions the batch has touched.
+    const partitions: Record<string, PartitionRateLimitState> = {
+      ...initialState.partitions,
+    };
 
     for (let index = 0; index < requests.length; index++) {
       const req = requests[index]!;
-      const decision = this.evaluate(req, policy, currentState, index);
+      const decision = this.evaluateStep(
+        req,
+        policy,
+        policyDigest,
+        partitions,
+        index,
+      );
       decisions.push(decision);
-      currentState = decision.nextState;
+      partitions[decision.partitionKey] = decision.nextPartitionState;
     }
 
     return {
       policyDigest,
       decisions,
-      finalState: currentState,
+      finalState: { partitions },
       summary: summarizeDecisions(decisions),
     };
   }
