@@ -10,6 +10,8 @@ The built-in `FREE`, `PRO`, and `ENTERPRISE` tier presets in `src/domain/presets
 | `PRO` | `TOKEN_BUCKET` | 60 | 60s | 20 | `1` token/sec |
 | `ENTERPRISE` | `TOKEN_BUCKET` | 600 | 60s | 100 | `10` tokens/sec |
 
+These are defaults, not a fixed list: a policy's `tiers` map may define any tier names (see "Defining tiers" in the README).
+
 ## Design & Arithmetic Guarantees
 
 - **Clock Injection & Timezone Strictness**: Every evaluation requires an explicit UTC ISO-8601 timestamp with a timezone offset (`Z` or `±HH:MM`). Offset-less timestamps (e.g., `2026-01-01T00:00:00`) are rejected to prevent ambiguous local-time drift.

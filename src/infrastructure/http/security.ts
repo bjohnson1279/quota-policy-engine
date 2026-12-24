@@ -4,6 +4,7 @@ import {
   QuotaPolicyConfigSchema,
   QuotaTierSchema,
 } from '../../application/index.js';
+import { DEFAULT_POLICY_CONFIG } from '../../domain/index.js';
 import type { QuotaPolicyConfig, QuotaTier } from '../../domain/index.js';
 import { buildProblemDetails } from './problem-details.js';
 import type { ProblemDetails } from './problem-details.js';
@@ -71,6 +72,17 @@ export const HttpServerConfigSchema = z
       ids.add(key.id);
       hashes.add(key.keySha256);
     });
+
+    const { tiers } = cfg.policy ?? DEFAULT_POLICY_CONFIG;
+    for (const [tenantId, tier] of Object.entries(cfg.tenantTiers ?? {})) {
+      if (!Object.hasOwn(tiers, tier)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['tenantTiers', tenantId],
+          message: `tenant "${tenantId}" is assigned tier "${tier}", which the policy does not define`,
+        });
+      }
+    }
   });
 
 export type ApiKeyConfig = z.infer<typeof ApiKeyConfigSchema>;

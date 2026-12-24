@@ -105,7 +105,10 @@ export class QuotaPolicyEngine {
     request: QuotaRequest,
     policy: QuotaPolicyConfig,
   ): ResolvedRuleResult {
-    const baseRule = policy.tiers[request.tier];
+    // Tier names come from callers, so ignore inherited keys such as "constructor".
+    const baseRule = Object.hasOwn(policy.tiers, request.tier)
+      ? policy.tiers[request.tier]
+      : undefined;
     if (!baseRule) {
       throw new DomainValidationError(
         'UNKNOWN_TIER',

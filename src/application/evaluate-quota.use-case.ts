@@ -2,13 +2,12 @@ import {
   DEFAULT_POLICY_CONFIG,
   EMPTY_STATE_SNAPSHOT,
   QuotaPolicyEngine,
-  TIER_PRESET_LIST,
+  TIER_PRESETS,
 } from '../domain/index.js';
 import type {
   QuotaDecision,
   QuotaPolicyConfig,
   QuotaSequenceResult,
-  QuotaTier,
   TierPreset,
 } from '../domain/index.js';
 import {
@@ -20,6 +19,13 @@ import type {
   EvaluateQuotaBatchInput,
   EvaluateQuotaInput,
 } from './schemas.js';
+
+const PRESET_TEXT = new Map<string, Pick<TierPreset, 'label' | 'description'>>(
+  Object.values(TIER_PRESETS).map(({ tier, label, description }) => [
+    tier,
+    { label, description },
+  ]),
+);
 
 export interface ListTiersResult {
   readonly policyId: string;
@@ -64,10 +70,14 @@ export class EvaluateQuotaUseCase {
       policyId: policy.policyId,
       version: policy.version,
       policyDigest: this.engine.computePolicyDigest(policy),
-      // Keep preset labels, but report the rules actually in force.
-      tiers: TIER_PRESET_LIST.map((preset) => ({
-        ...preset,
-        rule: policy.tiers[preset.tier as QuotaTier],
+      // Keep preset labels for built-in names, but report the rules actually in force.
+      tiers: Object.entries(policy.tiers).map(([tier, rule]) => ({
+        tier,
+        ...(PRESET_TEXT.get(tier) ?? {
+          label: tier,
+          description: 'Operator-defined tier.',
+        }),
+        rule,
       })),
     };
   }
