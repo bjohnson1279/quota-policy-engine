@@ -60,6 +60,8 @@ A key may be bound to one `tenantId`; it is then refused for any other tenant. `
 
 `/batch` and `/replay-diff` accept at most `maxBatchSize` requests (default 1000) and answer `413` above that.
 
+Each decision in a batch or replay result carries `nextPartitionState`, the state of the one partition it touched, rather than a full `nextState` snapshot. For a batch, the complete snapshot after the last request is `finalState`. A single `evaluateQuota` call still returns `nextState`.
+
 ### Server-owned state
 
 `/v1/quotas/check` is the live endpoint. The server keeps each partition's state (`tenantId::route`) in its state store and stamps the check with its own clock, so a caller cannot reset or rewind its own limit. A `/check` body that carries `state`, or a `request.timestamp`, is refused with `403` whatever the key, and the response no longer includes `nextState`.

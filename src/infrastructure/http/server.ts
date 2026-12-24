@@ -105,7 +105,7 @@ function quotaGuard(
 
 function applyRateLimitHeaders(
   reply: FastifyReply,
-  decision: QuotaDecision,
+  decision: Omit<QuotaDecision, 'nextState'>,
 ): void {
   reply.header('RateLimit-Limit', String(decision.limit));
   reply.header('RateLimit-Remaining', String(decision.remaining));
