@@ -6,39 +6,25 @@ on:
   pull_request:
     branches: [main, master]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  ci:
+    uses: bjohnson1279/ci-workflows/.github/workflows/node-ci.yml@feat/redis-dynamodb-checks
+    with:
+      redis: true
+      redis-version: "7"
+
+  # The branch rules on main require a check with this name.
   verify:
+    name: verify
+    needs: ci
+    if: always()
     runs-on: ubuntu-latest
-    services:
-      redis:
-        image: redis:7-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 10
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-          cache: 'npm'
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Typecheck
-        run: npm run typecheck
-
-      - name: Run tests
-        run: npm test
-        env:
-          REDIS_URL: redis://localhost:6379
-
-      - name: Build package
-        run: npm run build
+      - run: test "${{ needs.ci.result }}" = success
